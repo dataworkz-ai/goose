@@ -317,7 +317,47 @@ struct SkillDirectory {
     preserve_path: bool,
 }
 
+/// `GOOSE_SKILL_DIRS`: a comma-separated list of the only directories skills are discovered in. Relative entries
+/// resolve against the session's working directory. When set, no home, config or plugin skill directory is searched,
+/// and the listed directories are reported as project-scoped and read-only.
+fn configured_skill_dirs(config: &Config) -> Option<Vec<PathBuf>> {
+    let raw = config.get_param::<String>("GOOSE_SKILL_DIRS").ok()?;
+    let dirs: Vec<PathBuf> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    (!dirs.is_empty()).then_some(dirs)
+}
+
+/// `GOOSE_BUILTIN_SKILLS=false` leaves out the skills compiled into goose.
+fn builtin_skills_enabled(config: &Config) -> bool {
+    config
+        .get_param::<bool>("GOOSE_BUILTIN_SKILLS")
+        .unwrap_or(true)
+}
+
 fn all_skill_dirs_with_config(working_dir: Option<&Path>, config: &Config) -> Vec<SkillDirectory> {
+    if let Some(configured) = configured_skill_dirs(config) {
+        return configured
+            .into_iter()
+            .filter_map(|dir| {
+                let path = if dir.is_absolute() {
+                    dir
+                } else {
+                    working_dir?.join(dir)
+                };
+                Some(SkillDirectory {
+                    path,
+                    is_global: false,
+                    writable: false,
+                    preserve_path: false,
+                })
+            })
+            .collect();
+    }
+
     let mut dirs = Vec::new();
     let plugin_dirs = enabled_plugin_skill_dirs_with_config(working_dir, config);
 
@@ -466,7 +506,12 @@ fn discover_skills_with_config(working_dir: Option<&Path>, config: &Config) -> V
     let mut sources = oi_kit_agent::skills::discover_skills(roots);
     let mut seen: HashSet<_> = sources.iter().map(|source| source.name.clone()).collect();
 
-    for content in builtin::get_all() {
+    let builtins = if builtin_skills_enabled(config) {
+        builtin::get_all()
+    } else {
+        Vec::new()
+    };
+    for content in builtins {
         if let Some(skill) = parse_builtin_skill(content) {
             if seen.insert(skill.name.clone()) {
                 sources.push(skill);
@@ -666,6 +711,88 @@ mod tests {
 
         assert!(skill.global);
         assert!(skill.writable);
+    }
+
+    #[test]
+    fn goose_skill_dirs_limits_discovery_to_the_listed_directories() {
+        let project = tempfile::tempdir().unwrap();
+        let path_root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        write_test_skill(
+            &project.path().join(".claude/skills/allowed"),
+            "allowed",
+            "allowed body",
+        );
+        write_test_skill(
+            &project.path().join(".agents/skills/project-other"),
+            "project-other",
+            "x",
+        );
+        write_test_skill(
+            &project.path().join(".goose/skills/goose-dir"),
+            "goose-dir",
+            "x",
+        );
+        write_test_skill(
+            &home.path().join(".claude/skills/home-skill"),
+            "home-skill",
+            "x",
+        );
+        write_test_skill(
+            &home.path().join(".agents/skills/home-agents"),
+            "home-agents",
+            "x",
+        );
+        write_test_skill(
+            &path_root.path().join("config/skills/config-skill"),
+            "config-skill",
+            "x",
+        );
+
+        let config = Config::new(path_root.path().join("test-config.yaml"), "skills-test").unwrap();
+        let _guard = env_lock::lock_env([
+            ("GOOSE_PATH_ROOT", path_root.path().to_str()),
+            ("HOME", home.path().to_str()),
+            ("GOOSE_SKILL_DIRS", Some(".claude/skills")),
+            ("GOOSE_BUILTIN_SKILLS", Some("false")),
+            ("PLUGINS", None),
+        ]);
+
+        let skills = discover_skills_with_config(Some(project.path()), &config);
+        let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+        assert_eq!(names, vec!["allowed"]);
+        assert!(!skills[0].global);
+        assert!(!skills[0].writable);
+        let dirs = all_skill_dirs_with_config(Some(project.path()), &config);
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].path, project.path().join(".claude/skills"));
+    }
+
+    #[test]
+    fn builtin_skills_are_listed_unless_disabled() {
+        let project = tempfile::tempdir().unwrap();
+        let path_root = tempfile::tempdir().unwrap();
+        let config = Config::new(path_root.path().join("test-config.yaml"), "skills-test").unwrap();
+        {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_PATH_ROOT", path_root.path().to_str()),
+                ("GOOSE_SKILL_DIRS", Some(".claude/skills")),
+                ("GOOSE_BUILTIN_SKILLS", None),
+                ("PLUGINS", None),
+            ]);
+            let skills = discover_skills_with_config(Some(project.path()), &config);
+            assert!(skills
+                .iter()
+                .any(|skill| matches!(skill.kind, SkillKind::Builtin)));
+        }
+        let _guard = env_lock::lock_env([
+            ("GOOSE_PATH_ROOT", path_root.path().to_str()),
+            ("GOOSE_SKILL_DIRS", Some(".claude/skills")),
+            ("GOOSE_BUILTIN_SKILLS", Some("false")),
+            ("PLUGINS", None),
+        ]);
+        let skills = discover_skills_with_config(Some(project.path()), &config);
+        assert!(skills.is_empty());
     }
 
     #[test]

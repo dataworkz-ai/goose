@@ -11,7 +11,14 @@ pub fn setup_logging(name: Option<&str>) -> &'static Result<()> {
     INIT.get_or_init(|| {
         use tracing_subscriber::util::SubscriberInitExt;
 
-        init_goose_request_log()?;
+        // GOOSE_LLM_REQUEST_LOG=false: no llm_request.*.jsonl (full provider requests and responses, kept for
+        // `goose doctor` / diagnostics only) under the state directory's logs.
+        if goose::config::Config::global()
+            .get_param::<bool>("GOOSE_LLM_REQUEST_LOG")
+            .unwrap_or(true)
+        {
+            init_goose_request_log()?;
+        }
         let config = goose::logging::LoggingConfig {
             component: "cli",
             name,

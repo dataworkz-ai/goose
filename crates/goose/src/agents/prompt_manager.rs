@@ -47,6 +47,8 @@ pub struct SystemPromptBuilder<'a, M> {
     code_execution_mode: bool,
     include_extensions: bool,
     goose_mode: Option<GooseMode>,
+    /// The session's start (hour), when known: keeps the system prompt identical for the whole session.
+    session_date_timestamp: Option<String>,
 }
 
 impl<'a> SystemPromptBuilder<'a, PromptManager> {
@@ -54,6 +56,14 @@ impl<'a> SystemPromptBuilder<'a, PromptManager> {
         self.system_prompt_override = session.system_prompt_override.clone();
         self.prompt_extras
             .extend(session.system_prompt_extras.clone());
+        // The system prompt is rebuilt for every request. With the wall-clock hour in it, it changed whenever a session
+        // crossed an hour, which invalidates the prompt cache and every earlier Anthropic thinking block (they are bound
+        // to the system prompt that produced them: a 400 "bound to a different conversation"). The session's start
+        // hour is stable; the turn-context message still carries the current time each turn.
+        if session.created_at.timestamp() > 0 {
+            self.session_date_timestamp =
+                Some(session.created_at.format("%Y-%m-%d %H:00 %:z").to_string());
+        }
         self
     }
 
@@ -127,7 +137,10 @@ impl<'a> SystemPromptBuilder<'a, PromptManager> {
 
         let context = SystemPromptContext {
             extensions: sanitized_extensions_info,
-            current_date_time: self.manager.current_date_timestamp.clone(),
+            current_date_time: self
+                .session_date_timestamp
+                .clone()
+                .unwrap_or_else(|| self.manager.current_date_timestamp.clone()),
             goose_mode,
             is_autonomous: goose_mode == GooseMode::Auto,
             code_execution_mode: self.code_execution_mode,
@@ -241,6 +254,7 @@ impl PromptManager {
             code_execution_mode: false,
             include_extensions: true,
             goose_mode: None,
+            session_date_timestamp: None,
         }
     }
 }
@@ -257,6 +271,32 @@ mod tests {
             system_prompt_override: Some(system_prompt_override.to_string()),
             ..Session::default()
         }
+    }
+
+    #[test]
+    fn test_system_prompt_date_is_the_session_start() {
+        let created = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let session = Session {
+            created_at: created,
+            system_prompt_override: Some("now={{ current_date_time }}".to_string()),
+            ..Session::default()
+        };
+        let early = PromptManager::with_timestamp(
+            DateTime::<Utc>::from_timestamp(1_800_000_100, 0).unwrap(),
+        );
+        let late = PromptManager::with_timestamp(
+            DateTime::<Utc>::from_timestamp(1_800_090_000, 0).unwrap(),
+        );
+        // Only the rendered base prompt: hint files of the test's working directory are not under test.
+        let first_line = |m: &PromptManager| {
+            let prompt = m
+                .build_system_prompt(&session, vec![], GooseMode::Auto)
+                .unwrap();
+            prompt.lines().next().unwrap_or_default().to_string()
+        };
+        let expected = format!("now={}", created.format("%Y-%m-%d %H:00 %:z"));
+        assert_eq!(first_line(&early), expected);
+        assert_eq!(first_line(&late), expected);
     }
 
     #[test]
