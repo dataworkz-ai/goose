@@ -18,6 +18,15 @@ const FILES_NOTE: &str = "files";
 
 pub struct SubdirectoryHintOperation;
 
+/// `GOOSE_SUBDIRECTORY_HINTS=false` (environment or goose config) turns subdirectory hints off: hint files from folders
+/// the agent touches would otherwise be appended to its tool results, and they are files the agent itself can write.
+/// The working directory's own hint files are not affected.
+fn subdirectory_hints_enabled() -> bool {
+    crate::config::Config::global()
+        .get_param::<bool>("GOOSE_SUBDIRECTORY_HINTS")
+        .unwrap_or(true)
+}
+
 #[async_trait]
 impl Operation<Session, GooseEffect> for SubdirectoryHintOperation {
     fn name(&self) -> &'static str {
@@ -30,6 +39,9 @@ impl Operation<Session, GooseEffect> for SubdirectoryHintOperation {
         conversation: &Conversation,
         results: &mut Message,
     ) -> Result<()> {
+        if !subdirectory_hints_enabled() {
+            return Ok(());
+        }
         let answered: HashSet<&str> = results
             .content
             .iter()
