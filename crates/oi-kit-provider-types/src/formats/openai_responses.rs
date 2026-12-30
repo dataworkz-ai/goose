@@ -383,6 +383,21 @@ pub enum ResponsesStreamEvent {
         output_index: i32,
         arguments: String,
     },
+    /// A streamed piece of a reasoning item's summary. Emitted as thinking deltas so clients can show the model's
+    /// reasoning while it is produced; the final reasoning item then contributes only its encrypted content.
+    #[serde(rename = "response.reasoning_summary_text.delta")]
+    ReasoningSummaryTextDelta {
+        #[serde(default)]
+        sequence_number: Option<i32>,
+        item_id: String,
+        #[serde(default)]
+        output_index: Option<i32>,
+        #[serde(default)]
+        summary_index: Option<i32>,
+        delta: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        obfuscation: Option<String>,
+    },
     #[serde(rename = "response.refusal.delta")]
     RefusalDelta {
         sequence_number: i32,
@@ -417,6 +432,7 @@ impl ResponsesStreamEvent {
                 | Self::OutputTextDelta { .. }
                 | Self::FunctionCallArgumentsDelta { .. }
                 | Self::RefusalDelta { .. }
+                | Self::ReasoningSummaryTextDelta { .. }
                 | Self::OutputItemDone { .. }
         )
     }
@@ -440,6 +456,7 @@ fn is_known_responses_stream_event_type(event_type: &str) -> bool {
             | "response.function_call_arguments.done"
             | "response.refusal.delta"
             | "response.refusal.done"
+            | "response.reasoning_summary_text.delta"
             | "error"
             | "keepalive"
     )
@@ -1234,6 +1251,7 @@ pub fn get_responses_usage(response: &ResponsesApiResponse) -> Usage {
 fn process_streaming_output_items(
     output_items: Vec<ResponseOutputItemInfo>,
     is_text_response: bool,
+    streamed_reasoning: &HashSet<String>,
 ) -> anyhow::Result<Vec<MessageContentBlock>> {
     let mut content = Vec::new();
     let mut tool_request_ids = HashSet::new();
@@ -1245,9 +1263,16 @@ fn process_streaming_output_items(
                 summary,
                 encrypted_content,
             } => {
+                // The summary text already went out as thinking deltas: keep only the encrypted content here, so
+                // the text is not shown twice. Conversation::push merges this signed, empty block into the
+                // streamed one when they are adjacent, and replay needs only the encrypted content.
+                let streamed = id
+                    .as_ref()
+                    .is_some_and(|id| streamed_reasoning.contains(id));
+                let summary: &[SummaryText] = if streamed { &[] } else { &summary };
                 content.extend(reasoning_from_output(
                     id,
-                    &summary,
+                    summary,
                     encrypted_content.as_deref(),
                 ));
             }
@@ -1350,6 +1375,8 @@ where
         let mut is_text_response = false;
         let mut output_token_limit_reached = false;
         let mut first_token_at = None;
+        let mut streamed_reasoning: HashSet<String> = HashSet::new();
+        let mut last_summary_part: Option<(String, i32)> = None;
 
         'outer: while let Some(response) = stream.next().await {
             let response_str = response?;
@@ -1416,6 +1443,34 @@ where
                             msg = msg.with_id(id.clone());
                         }
 
+                        yield (Some(msg), None);
+                    }
+                }
+
+                ResponsesStreamEvent::ReasoningSummaryTextDelta { item_id, summary_index, delta, .. } => {
+                    let delta = strip_unicode_tags(&delta);
+                    if !delta.is_empty() {
+                        // Summary parts of one reasoning item are joined with "\n", as in reasoning_from_output.
+                        let part = (item_id.clone(), summary_index.unwrap_or(0));
+                        let separator = match &last_summary_part {
+                            Some(prev) if prev.0 == part.0 && prev.1 != part.1 => "\n",
+                            _ => "",
+                        };
+                        last_summary_part = Some(part);
+                        streamed_reasoning.insert(item_id.clone());
+
+                        let mut msg = Message::new(
+                            Role::Assistant,
+                            chrono::Utc::now().timestamp(),
+                            vec![MessageContentBlock::thinking_with_id(
+                                format!("{separator}{delta}"),
+                                "",
+                                Some(item_id.clone()),
+                            )],
+                        );
+                        if let Some(id) = &response_id {
+                            msg = msg.with_id(id.clone());
+                        }
                         yield (Some(msg), None);
                     }
                 }
@@ -1542,7 +1597,7 @@ where
         let final_usage = final_usage.map(|usage| usage.with_first_token_at(first_token_at));
 
         // Process final output items and yield usage data
-        let content = process_streaming_output_items(output_items, is_text_response)?;
+        let content = process_streaming_output_items(output_items, is_text_response, &streamed_reasoning)?;
 
         if !content.is_empty() {
             let mut message = Message::new(Role::Assistant, chrono::Utc::now().timestamp(), content);
@@ -1644,6 +1699,132 @@ mod tests {
         )
         .expect("output item should parse");
         assert!(matches!(item, ResponseOutputItem::Message { content, .. } if content.is_empty()));
+    }
+
+    async fn collect_responses_stream(lines: Vec<String>) -> anyhow::Result<Vec<Message>> {
+        let response_stream = tokio_stream::iter(lines.into_iter().map(Ok));
+        let messages = responses_api_to_streaming_message(response_stream);
+        futures::pin_mut!(messages);
+        let mut out = Vec::new();
+        while let Some(item) = messages.next().await {
+            let (message, _usage) = item?;
+            out.extend(message);
+        }
+        Ok(out)
+    }
+
+    fn thinking_blocks(message: &Message) -> Vec<(String, String)> {
+        message
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                MessageContentBlock::Thinking(t) => Some((t.thinking.clone(), t.signature.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_responses_stream_emits_reasoning_summary_deltas() -> anyhow::Result<()> {
+        let lines = vec![
+            r#"data: {"type":"response.created","sequence_number":1,"response":{"id":"resp_r","object":"response","created_at":1737368310,"status":"in_progress","model":"gpt-5.6-sol","output":[]}}"#.to_string(),
+            r#"data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[]}}"#.to_string(),
+            r#"data: {"type":"response.reasoning_summary_part.added","sequence_number":3,"item_id":"rs_1","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}"#.to_string(),
+            r#"data: {"type":"response.reasoning_summary_text.delta","sequence_number":4,"item_id":"rs_1","output_index":0,"summary_index":0,"delta":"**Planning**"}"#.to_string(),
+            r#"data: {"type":"response.reasoning_summary_text.delta","sequence_number":5,"item_id":"rs_1","output_index":0,"summary_index":0,"delta":" the answer"}"#.to_string(),
+            r#"data: {"type":"response.reasoning_summary_text.done","sequence_number":6,"item_id":"rs_1","output_index":0,"summary_index":0,"text":"**Planning** the answer"}"#.to_string(),
+            r#"data: {"type":"response.reasoning_summary_text.delta","sequence_number":7,"item_id":"rs_1","output_index":0,"summary_index":1,"delta":"Second part"}"#.to_string(),
+            r#"data: {"type":"response.output_text.delta","sequence_number":8,"item_id":"msg_1","output_index":1,"content_index":0,"delta":"Done."}"#.to_string(),
+            r#"data: {"type":"response.completed","sequence_number":9,"response":{"id":"resp_r","object":"response","created_at":1737368310,"status":"completed","model":"gpt-5.6-sol","output":[{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"**Planning** the answer"},{"type":"summary_text","text":"Second part"}],"encrypted_content":"enc_abc"},{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Done.","annotations":[]}]}],"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"output_tokens_details":{"reasoning_tokens":12}}}}"#.to_string(),
+            "data: [DONE]".to_string(),
+        ];
+        let messages = collect_responses_stream(lines).await?;
+
+        // Reasoning arrives as deltas, in order, before the text, all under the response id.
+        let deltas: Vec<String> = messages
+            .iter()
+            .flat_map(thinking_blocks)
+            .filter(|(_, sig)| sig.is_empty())
+            .map(|(text, _)| text)
+            .collect();
+        assert_eq!(deltas, vec!["**Planning**", " the answer", "\nSecond part"]);
+        assert!(messages.iter().all(|m| m.id.as_deref() == Some("resp_r")));
+
+        // The final message carries the encrypted content without repeating the summary text.
+        let last = messages.last().unwrap();
+        assert_eq!(
+            thinking_blocks(last),
+            vec![(String::new(), "enc_abc".to_string())]
+        );
+
+        // Stored conversation: the full summary once, and the signature kept for replay.
+        let mut conversation = crate::conversation::Conversation::empty();
+        for m in messages {
+            conversation.push(m);
+        }
+        let stored = conversation.messages().last().unwrap();
+        let blocks = thinking_blocks(stored);
+        let text: String = blocks.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(text, "**Planning** the answer\nSecond part");
+        assert_eq!(blocks.iter().filter(|(_, sig)| sig == "enc_abc").count(), 1);
+        // The signed block keeps the reasoning item id, which replay sends back with the encrypted content.
+        let ids: Vec<Option<&str>> = stored
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                MessageContentBlock::Thinking(t) if t.signature == "enc_abc" => {
+                    Some(t.id.as_deref())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec![Some("rs_1")]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_streamed_reasoning_merges_with_its_signed_block_and_keeps_the_item_id(
+    ) -> anyhow::Result<()> {
+        // Reasoning with nothing after it: the closing signed block merges into the streamed one.
+        let lines = vec![
+            r#"data: {"type":"response.created","sequence_number":1,"response":{"id":"resp_m","object":"response","created_at":1737368310,"status":"in_progress","model":"gpt-5.6-sol","output":[]}}"#.to_string(),
+            r#"data: {"type":"response.reasoning_summary_text.delta","sequence_number":2,"item_id":"rs_9","output_index":0,"summary_index":0,"delta":"Thinking it over"}"#.to_string(),
+            r#"data: {"type":"response.completed","sequence_number":3,"response":{"id":"resp_m","object":"response","created_at":1737368310,"status":"completed","model":"gpt-5.6-sol","output":[{"id":"rs_9","type":"reasoning","summary":[{"type":"summary_text","text":"Thinking it over"}],"encrypted_content":"enc_m"}],"usage":{"input_tokens":5,"output_tokens":7,"total_tokens":12}}}"#.to_string(),
+            "data: [DONE]".to_string(),
+        ];
+        let mut conversation = crate::conversation::Conversation::empty();
+        for m in collect_responses_stream(lines).await? {
+            conversation.push(m);
+        }
+        let stored = conversation.messages().last().unwrap();
+        let thinking: Vec<_> = stored
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                MessageContentBlock::Thinking(t) => {
+                    Some((t.thinking.as_str(), t.signature.as_str(), t.id.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, vec![("Thinking it over", "enc_m", Some("rs_9"))]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_responses_stream_without_summary_deltas_keeps_full_reasoning(
+    ) -> anyhow::Result<()> {
+        let lines = vec![
+            r#"data: {"type":"response.created","sequence_number":1,"response":{"id":"resp_n","object":"response","created_at":1737368310,"status":"in_progress","model":"gpt-5.6-sol","output":[]}}"#.to_string(),
+            r#"data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_n","object":"response","created_at":1737368310,"status":"completed","model":"gpt-5.6-sol","output":[{"id":"rs_2","type":"reasoning","summary":[{"type":"summary_text","text":"Whole summary"}],"encrypted_content":"enc_xyz"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}"#.to_string(),
+            "data: [DONE]".to_string(),
+        ];
+        let messages = collect_responses_stream(lines).await?;
+        assert_eq!(
+            thinking_blocks(messages.last().unwrap()),
+            vec![("Whole summary".to_string(), "enc_xyz".to_string())]
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -3329,7 +3510,7 @@ mod tests {
         }))
         .unwrap();
 
-        let content = process_streaming_output_items(vec![item], false).unwrap();
+        let content = process_streaming_output_items(vec![item], false, &HashSet::new()).unwrap();
         let text = content
             .iter()
             .filter_map(MessageContentBlock::as_text)
@@ -3462,7 +3643,7 @@ mod tests {
         }"#;
 
         let item: ResponseOutputItemInfo = serde_json::from_str(json).unwrap();
-        let content = process_streaming_output_items(vec![item], false)?;
+        let content = process_streaming_output_items(vec![item], false, &HashSet::new())?;
         assert_eq!(content.len(), 1);
         if let MessageContentBlock::Text(t) = &content[0] {
             assert_eq!(t.text, "I'm unable to assist.");
@@ -3497,13 +3678,13 @@ mod tests {
             }],
         }];
 
-        let content = process_streaming_output_items(output_items.clone(), true)?;
+        let content = process_streaming_output_items(output_items.clone(), true, &HashSet::new())?;
         assert!(
             content.is_empty(),
             "refusal should be suppressed when already streamed"
         );
 
-        let content = process_streaming_output_items(output_items, false)?;
+        let content = process_streaming_output_items(output_items, false, &HashSet::new())?;
         assert_eq!(
             content.len(),
             1,
@@ -3540,7 +3721,7 @@ mod tests {
             }],
         }];
 
-        let content = process_streaming_output_items(output_items, true)?;
+        let content = process_streaming_output_items(output_items, true, &HashSet::new())?;
         assert_eq!(content.len(), 1, "reasoning text should be kept");
         assert!(
             matches!(content[0], MessageContentBlock::Thinking(_)),
@@ -3560,7 +3741,8 @@ mod tests {
             arguments: "{}".to_string(),
         }];
 
-        let error = process_streaming_output_items(output_items, false).unwrap_err();
+        let error =
+            process_streaming_output_items(output_items, false, &HashSet::new()).unwrap_err();
         assert!(
             error.to_string().contains("missing call_id and id"),
             "unexpected error: {error}"
@@ -3593,7 +3775,7 @@ mod tests {
             },
         ];
 
-        let content = process_streaming_output_items(output_items, false)?;
+        let content = process_streaming_output_items(output_items, false, &HashSet::new())?;
         for (content, expected_id) in content.into_iter().zip(["call_1", "call_2"]) {
             let MessageContentBlock::ToolRequest(tool_request) = content else {
                 panic!("expected tool request content");
@@ -3636,7 +3818,8 @@ mod tests {
             },
         ];
 
-        let error = process_streaming_output_items(output_items, false).unwrap_err();
+        let error =
+            process_streaming_output_items(output_items, false, &HashSet::new()).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -3675,7 +3858,8 @@ mod tests {
         ];
 
         for output_item in output_items {
-            let error = process_streaming_output_items(vec![output_item], false).unwrap_err();
+            let error = process_streaming_output_items(vec![output_item], false, &HashSet::new())
+                .unwrap_err();
             assert!(
                 error
                     .to_string()
@@ -4036,7 +4220,7 @@ mod tests {
             },
         ];
 
-        let content = process_streaming_output_items(output_items, false)?;
+        let content = process_streaming_output_items(output_items, false, &HashSet::new())?;
         assert_eq!(content.len(), 2);
 
         for (block, expected_id) in content.iter().zip(["call_bad", "call_null"]) {
@@ -4136,7 +4320,7 @@ mod tests {
             },
         ];
 
-        let content = process_streaming_output_items(output_items, false)?;
+        let content = process_streaming_output_items(output_items, false, &HashSet::new())?;
         assert_eq!(content.len(), 2);
 
         let MessageContentBlock::ToolRequest(malformed_req) = &content[0] else {
